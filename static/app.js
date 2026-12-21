@@ -191,7 +191,8 @@ function md(src) {
 }
 async function fillSteps(r, original, lang = LANG) {
   const box = $("#steps"); if (!box) return;
-  const local = () => md(r.steps || r.desc || "");
+  // your own recipes keep both: steps (English) + steps_zh (中文, original wording when imported from Chinese)
+  const local = () => r.custom ? md((original || lang === "zh-CN" ? r.steps_zh || r.steps : r.steps || r.steps_zh) || r.desc || "") : md(r.steps || r.desc || "");
   if (original || lang === "zh-CN" || !r.aid) {
     box.innerHTML = local() || `<p class="muted">No steps saved. <a href="${esc(r.url)}" target="_blank" rel="noopener">Open source ↗</a></p>`;
     if (!original && lang !== "zh-CN" && !r.aid && !r.custom) box.insertAdjacentHTML("afterbegin", `<p class="small muted">No ${esc(LANGS[lang])} version of this one yet — showing original.</p>`);
@@ -217,10 +218,44 @@ let DB = null, BASE = [], RECIPES = [], BYID = {}, TAB = "week";
 const ui = { store: "", q: "", cat: "", prot: "", stars: "", kcal: "", ing: "", quick: "", rail: false, sort: "match", limit: 40 };
 const S = () => Object.assign({}, DEFAULT_SETTINGS, DB.settings);
 
+// ---------- offline ----------
+// Last good copy of your data lives on this phone, so the shopping list works with no signal.
+// Edits made offline are kept here too and sent to the server when the connection comes back.
+const LS = { get: (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } }, set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} } };
+let OFFLINE = false;
+const pending = () => LS.get("pending", []);
+function setOffline(on) {
+  OFFLINE = on;
+  document.body.classList.toggle("offline", on);
+  const n = pending().length, b = $("#netbar");
+  if (b) { b.hidden = !on && !n; b.textContent = on ? `📴 Offline — showing the copy saved on this phone${n ? " · changes will sync when back online" : ""}` : "⏳ Syncing changes…"; }
+}
+async function flush() {
+  const todo = pending(); if (!todo.length) return true;
+  for (const s of todo) {
+    try {
+      const res = await fetch("/api/db/" + s, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(DB[s]) });
+      if (!res.ok) throw new Error(res.status);
+    } catch { setOffline(true); return false; }
+    LS.set("pending", pending().filter((x) => x !== s));
+  }
+  setOffline(false); toast("Back online — changes synced");
+  return true;
+}
 async function load() {
-  const [db, rec, words] = await Promise.all([fetch("/api/db").then((r) => r.json()), BASE.length ? BASE : fetch("/api/recipes").then((r) => r.json()),
-    fetch("/api/words").then((r) => r.json()).catch(() => ({}))]);
-  DB = db; BASE = rec; WORDS = words;
+  if (DB && pending().length && !(await flush())) return;  // never let the server copy overwrite unsynced edits
+  let db, rec, words;
+  try {
+    [db, rec, words] = await Promise.all([fetch("/api/db").then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); }), BASE.length ? BASE : fetch("/api/recipes").then((r) => r.json()),
+      fetch("/api/words").then((r) => r.json()).catch(() => LS.get("words", {}))]);
+    LS.set("db", db); LS.set("words", words);
+    setOffline(false);
+  } catch (e) {
+    db = DB || LS.get("db", null); words = WORDS && Object.keys(WORDS).length ? WORDS : LS.get("words", {}); rec = BASE;
+    if (!db) throw e;
+    setOffline(true);
+  }
+  DB = db; BASE = rec || []; WORDS = words;
   RECIPES = BASE.concat(DB.custom.map((c) => ({ ...c, custom: true })));
   BYID = Object.fromEntries(RECIPES.map((r) => [r.id, r]));
   for (const r of RECIPES) for (const i of r.ings) i.k = canon(i.n);
@@ -228,10 +263,13 @@ async function load() {
 }
 async function save(...sections) {
   if ((sections.includes("plan") || sections.includes("pantry")) && !sections.includes("shopping")) { syncShopping(); sections.push("shopping"); }
+  LS.set("db", DB);
   for (const s of sections) {
-    const res = await fetch("/api/db/" + s, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(DB[s]) });
-    if (!res.ok) { toast("Save failed — is the server running?"); return; }
+    let ok = false;
+    if (!pending().length) try { ok = (await fetch("/api/db/" + s, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(DB[s]) })).ok; } catch {}
+    if (!ok) { LS.set("pending", [...new Set([...pending(), s])]); setOffline(true); }
   }
+  if (pending().length) { if (!(await flush())) return; }
   if (sections.includes("custom")) await load();
 }
 
@@ -269,8 +307,11 @@ function lastCooked(id) { const c = noteOf(id).cooks; return c.length ? c[c.leng
 const hidden = (id) => noteOf(id).again === "no";
 
 // ---------- planner ----------
+// The week on screen follows the calendar: always this week, unless you page with ‹ › (not saved).
+let weekOff = 0;
 function currentWeek() {
-  if (!DB.plan.weekOf) DB.plan = { weekOf: mondayOf(today()), days: {}, seed: 1 };
+  if (!DB.plan.days) DB.plan = { days: {}, seed: 1 };
+  DB.plan.weekOf = addDays(mondayOf(today()), weekOff * 7);
   return DB.plan;
 }
 function score(r, ctx) {
@@ -330,6 +371,29 @@ function generate(reshuffle) {
     plan.days[date] = { dishes, servings: st.servings, locked: false, cooked: false };
   }
   save("plan");
+}
+// "+ dish" on a day card: top suggestions for that day, or search any recipe by name (EN or 中文).
+function addDishPicker(date) {
+  const plan = currentWeek(), day = plan.days[date];
+  const ctx = planCtx(Date.now() % 1e9, date);
+  (day?.dishes || []).forEach((id) => BYID[id] && reserve(BYID[id], ctx));
+  const exclude = new Set(Object.values(plan.days).flatMap((x) => x.dishes));
+  const sugg = rank("any", ctx, exclude).slice(0, 8).map((x) => x.r);
+  const btn = (r) => `<button class="btn" style="display:block;width:100%;text-align:left;margin:6px 0" data-act="plancook" data-id="${esc(r.id)}" data-d="${date}">${esc(dispName(r))} <span class="small muted">· ${esc(r.cat)} · ${esc(r.protein)}</span></button>`;
+  const f = fmtDay(date);
+  openModal(`<h3>Add a dish to ${f.dow} ${f.day}</h3>
+    <input id="addQ" type="search" placeholder="Search recipes…" style="width:100%" autocomplete="off">
+    <div id="addList"><p class="small muted">Suggested for this day</p>${sugg.map(btn).join("") || `<p class="muted">No suggestions — search above.</p>`}</div>`);
+  const q = $("#addQ"), list = $("#addList");
+  const run = () => {
+    if (q.dataset.composing) return; // don't fight pinyin input
+    const s = q.value.trim().toLowerCase();
+    if (!s) { list.innerHTML = `<p class="small muted">Suggested for this day</p>${sugg.map(btn).join("")}`; return; }
+    const hits = RECIPES.filter((r) => !hidden(r.id) && `${r.name} ${dispName(r)}`.toLowerCase().includes(s)).slice(0, 30);
+    list.innerHTML = hits.map(btn).join("") || `<p class="muted">No recipe matches “${esc(q.value)}”.</p>`;
+  };
+  q.addEventListener("input", run);
+  q.addEventListener("compositionend", () => { delete q.dataset.composing; run(); });
 }
 function swapDish(date, idx) {
   const plan = currentWeek(), day = plan.days[date];
@@ -393,6 +457,29 @@ function guessStore(name) {
   if (a === "🥬 Fruit & veg") return role("produce");
   return st[0];
 }
+// "Other…" in a shop dropdown: type any shop name; it joins your shop list (Settings) so it can be picked again.
+async function askStore() {
+  const n = (prompt("Where to buy it? (shop name)") || "").trim();
+  if (!n) return "";
+  const hit = S().stores.find((x) => x.toLowerCase() === n.toLowerCase());
+  if (hit) return hit;
+  DB.settings.stores = [...S().stores, n]; await save("settings");
+  return n;
+}
+// Optional product link per item ("this one, from this page"). Kept by item name in settings, so it survives
+// plan refreshes and comes back next time you buy the same thing.
+const linkKey = (x) => String(x.item || x.name).trim().toLowerCase();
+const linkOf = (x) => (DB.settings.shopLinks || {})[linkKey(x)] || "";
+function cleanUrl(u) {
+  u = String(u || "").trim(); if (!u) return "";
+  if (!/^https?:\/\//i.test(u)) u = "https://" + u;
+  try { const x = new URL(u); return /^https?:$/.test(x.protocol) ? x.href : ""; } catch { return ""; }
+}
+function setLink(x, u) {
+  const m = { ...(DB.settings.shopLinks || {}) }, k = linkKey(x);
+  if (u) m[k] = u; else delete m[k];
+  DB.settings.shopLinks = m;
+}
 const storeOf = (s) => (s.store && S().stores.includes(s.store) ? s.store : guessStore(s.item || s.name));
 // What the chosen days need: missing things to buy + pantry things that several dishes lean on.
 function shopNeeds() {
@@ -450,8 +537,9 @@ function viewShopping() {
   const aisleOf = (x) => (x.pet ? "🐾 Pets" : aisle(x.item || x.name));
   const shown = ui.store && byStore[ui.store] ? [ui.store] : stores.filter((st) => byStore[st]);
   const line = (x) => `<div class="list-item"><input type="checkbox" data-act="shoptick" data-id="${x.id}" ${x.done ? "checked" : ""}>
-      <span class="grow ${x.done ? "done" : ""}"><span class="small" title="${esc(aisleOf(x))}">${aisleOf(x).split(" ")[0]}</span> ${esc(label(x.name))}${x.amt ? ` <b class="small">≈ ${esc(x.amt)}</b>` : ""} ${x.for ? `<span class="small muted">· ${esc(x.for)}</span>` : ""}</span>
-      <select class="mv" data-act="shopstore" data-id="${x.id}" title="Buy at">${stores.map((st) => `<option ${storeOf(x) === st ? "selected" : ""}>${esc(st)}</option>`).join("")}</select>
+      <span class="grow ${x.done ? "done" : ""}"><span class="small" title="${esc(aisleOf(x))}">${aisleOf(x).split(" ")[0]}</span> ${linkOf(x) ? `<a href="${esc(linkOf(x))}" target="_blank" rel="noopener" title="Open product link">${esc(label(x.name))} ↗</a>` : esc(label(x.name))}${x.amt ? ` <b class="small">≈ ${esc(x.amt)}</b>` : ""} ${x.for ? `<span class="small muted">· ${esc(x.for)}</span>` : ""}</span>
+      <select class="mv" data-act="shopstore" data-id="${x.id}" title="Buy at">${stores.map((st) => `<option ${storeOf(x) === st ? "selected" : ""}>${esc(st)}</option>`).join("")}<option value="__other">Other…</option></select>
+      <button class="btn ghost sm" data-act="shoplink" data-id="${x.id}" title="${linkOf(x) ? "Change or remove the product link" : "Add a product link (photo/page so others know what to buy)"}">${linkOf(x) ? "🔗✓" : "🔗"}</button>
       <button class="btn ghost sm" data-act="shoprm" data-id="${x.id}">✕</button></div>`;
   const left = (st) => (byStore[st] || []).filter((x) => !x.done).length;
   return `<div class="card"><div class="row spread"><h3>🛒 Shopping list</h3>
@@ -460,7 +548,8 @@ function viewShopping() {
     <button class="btn sm" data-act="shopcopy">Copy</button>
     <button class="btn ghost sm" data-act="shopclear">Clear</button></div></div>
     <form class="row" data-form="shopadd" style="margin:8px 0"><input name="n" class="grow" placeholder="Add anything — toilet paper, cat litter, potting mix…" data-suggest autocomplete="off" autocorrect="off">
-      <select name="store"><option value="">Auto shop</option>${stores.map((st) => `<option>${esc(st)}</option>`).join("")}</select><button class="btn primary">Add</button></form>
+      <select name="store" data-act="shopformstore"><option value="">Auto shop</option>${stores.map((st) => `<option>${esc(st)}</option>`).join("")}<option value="__other">Other…</option></select><button class="btn primary">Add</button>
+      <input name="link" class="grow" inputmode="url" placeholder="Product link (optional)" autocomplete="off" autocapitalize="off"></form>
     ${up.length ? `<div class="row small" style="margin:6px 0"><span class="muted">Dinners this shop covers:</span>${up.map((d) => `<button class="chip pick ${on.has(d) ? "on" : ""}" data-act="shopday" data-d="${d}">${fmtDay(d).dow} ${fmtDay(d).day}</button>`).join("")}</div>` : `<p class="small muted">Plan some dinners and their missing ingredients appear here by themselves.</p>`}
     ${shop.length ? `<div class="row small" style="margin:6px 0 4px"><span class="muted">Shopping at:</span>
       <button class="chip pick ${ui.store ? "" : "on"}" data-act="shopfilter" data-v="">All</button>
@@ -551,17 +640,18 @@ function viewWeek() {
     if (!day) {
       const prev = plan.days[addDays(date, -1)];
       const left = prev && prev.servings > 2 ? `Leftovers: ${esc(prev.dishes.map((id) => BYID[id]?.name).join(" + "))}` : "No cooking — leftovers, freezer or eat out";
-      days.push(`<div class="card day off" data-day="${date}"><div class="d"><span class="small muted">${f.dow}</span><b>${f.day}</b></div><div class="row spread"><span class="muted">${left}</span><button class="btn sm" data-act="addcook" data-d="${date}">+ Cook</button></div></div>`);
+      days.push(`<div class="card day off ${isToday ? "today" : ""}" data-day="${date}" style="${isToday ? "border-color:var(--accent)" : ""}"><div class="d"><span class="small muted">${f.dow}</span><b>${f.day}</b>${isToday ? `<span class="chip">today</span>` : ""}</div><div class="row spread"><span class="muted">${left}</span><button class="btn sm" data-act="addcook" data-d="${date}">+ Cook</button></div></div>`);
       continue;
     }
     const dishes = day.dishes.map((id, j) => {
       const r = BYID[id];
-      if (!r) return `<div class="dish muted">Recipe removed</div>`;
+      if (!r) return `<div class="dish muted row spread">Recipe removed${day.cooked ? "" : ` <button class="btn ghost sm" data-act="rmdish" data-d="${date}" data-i="${j}" title="Remove this dish">✕</button>`}</div>`;
       const a = analyze(r);
       return `<div class="dish">
         <div class="row spread"><span class="name" data-act="open" data-id="${esc(id)}">${isFav(id) ? `<span class="favmark">♥</span> ` : ""}${esc(dispName(r))}</span>
           <span class="row">${day.cooked ? "" : `<button class="btn ghost sm" data-act="swap" data-d="${date}" data-i="${j}" title="Swap">↻ swap</button>`}
-          <a class="btn ghost sm" href="${esc(aiurUrl(r) || "#")}" target="_blank" rel="noopener">recipe ↗</a></span></div>
+          <a class="btn ghost sm" href="${esc(aiurUrl(r) || "#")}" target="_blank" rel="noopener">recipe ↗</a>
+          ${day.cooked ? "" : `<button class="btn ghost sm" data-act="rmdish" data-d="${date}" data-i="${j}" title="Remove this dish">✕</button>`}</span></div>
         <div class="row small muted">${esc(r.cat)} · ${esc(r.protein)}${r.stars ? " · " + "★".repeat(r.stars) : ""}
           · have ${a.have.length}/${a.ess}${a.missing.length ? ` · need: ${a.missing.slice(0, 4).map((m) => esc(label(m.n))).join(", ")}${a.missing.length > 4 ? "…" : ""}` : " ✓"}</div>
       </div>`;
@@ -576,20 +666,21 @@ function viewWeek() {
           <select data-act="servings" data-d="${date}" title="Servings">${[2, 3, 4, 5, 6].map((n) => `<option ${n === day.servings ? "selected" : ""} value="${n}">${n} serves</option>`).join("")}</select>
           ${lunch}
           ${day.cooked ? `<span class="chip good">✓ cooked</span>` : `
+            <button class="btn sm" data-act="adddish" data-d="${date}" title="Add a dish to this day">+ dish</button>
             <button class="btn sm" data-act="lock" data-d="${date}">${day.locked ? "🔒 locked" : "🔓 lock"}</button>
             <button class="btn sm primary" data-act="cooked" data-d="${date}">Cooked it</button>`}
-          <button class="btn ghost sm" data-act="rmday" data-d="${date}" title="Remove">✕</button>
+          <button class="btn ghost sm" data-act="rmday" data-d="${date}" title="Clear the whole day">Clear day</button>
         </div></div></div>`);
   }
   const shop = DB.shopping;
-  const nextWeek = daysFrom(addDays(plan.weekOf, 6)) < 0;
+  const pastWeek = weekOff < 0, laterWeek = weekOff > 0;
   return `${dueBanners()}
   <div class="row spread"><h2>Week of ${fmtDay(plan.weekOf).day} ${fmtDay(plan.weekOf).mon}</h2>
     <div class="row">
-      <button class="btn" data-act="weeknav" data-v="-7">‹</button><button class="btn" data-act="weeknav" data-v="7">›</button>
+      <button class="btn" data-act="weeknav" data-v="-7">‹</button>${weekOff ? `<button class="btn" data-act="weeknav" data-v="0">Today</button>` : ""}<button class="btn" data-act="weeknav" data-v="7">›</button>
       <button class="btn primary" data-act="gen">${Object.keys(plan.days).length ? "↻ Reshuffle" : "✨ Suggest week"}</button>
     </div></div>
-  ${nextWeek ? `<div class="banner info">This week is over. <button class="btn sm" data-act="weeknav" data-v="7">Start next week</button></div>` : ""}
+  ${pastWeek || laterWeek ? `<div class="banner info">You're looking at ${pastWeek ? "a past" : "a later"} week. <button class="btn sm" data-act="weeknav" data-v="0">Back to this week</button></div>` : ""}
   ${!DB.pantry.length ? `<div class="banner info">Tip: add what's in your fridge &amp; pantry first — suggestions use up what you have (expiring items first). <button class="btn sm" data-act="tab" data-v="pantry">Add food</button></div>` : ""}
   <p class="small muted">Cooking ${st.cookDays.length} nights · ${st.servings} serves each (2 dinner + ${st.servings - 2} lunch) · locked &amp; cooked days stay put on reshuffle · drag ⠿ onto another day to swap.</p>
   ${days.join("")}
@@ -977,7 +1068,7 @@ async function importGo() {
 const blankIng = () => ({ en: "", zh: "", qty: "", unit: "", optional: false, seasoning: false });
 function draftFromCustom(c) {
   return { edit: c.id, name_en: c.en || c.name, name_zh: c.en ? c.name : "", category: c.cat, protein: c.protein, difficulty: c.stars, serves: c.serves || 0,
-    summary: c.desc, img: c.img || "", url: c.url || "", steps: c.stepList || [],
+    summary: c.desc, img: c.img || "", url: c.url || "", steps: c.stepList || [], steps_zh: c.stepList_zh || [],
     ingredients: c.ingList || c.ings.map((i) => ({ ...blankIng(), en: label(i.n).split(" · ")[0], zh: HAS_ZH.test(i.n) ? i.n : "", optional: i.opt })) };
 }
 function ingRowHtml(i) {
@@ -1003,8 +1094,11 @@ function draftForm(d) {
     <div style="overflow-x:auto"><table id="dIngs"><tr><th>Qty</th><th>Unit</th><th>English</th><th>中文</th><th></th><th></th></tr>
       ${(d.ingredients.length ? d.ingredients : [blankIng()]).map(ingRowHtml).join("")}</table></div>
     <button class="btn sm" data-act="ingadd" style="margin-top:6px">+ Ingredient</button>
-    <h3 style="margin-top:14px">Steps <span class="small muted">(one per line)</span></h3>
-    <textarea id="dSteps" rows="8">${esc((d.steps || []).join("\n"))}</textarea>
+    <h3 style="margin-top:14px">Steps <span class="small muted">(one per line — fill one or both; the recipe's English/中文 toggle picks)</span></h3>
+    <p class="small muted" style="margin:4px 0">中文</p>
+    <textarea id="dStepsZh" rows="8" placeholder="步骤（中文）">${esc((d.steps_zh || []).join("\n"))}</textarea>
+    <p class="small muted" style="margin:4px 0">English</p>
+    <textarea id="dSteps" rows="8" placeholder="Steps (English)">${esc((d.steps || []).join("\n"))}</textarea>
     <input id="dUrl" type="url" placeholder="Source link (optional)" value="${esc(d.url)}" style="width:100%;margin-top:8px">
     <div class="row" style="margin-top:14px"><button class="btn primary" data-act="draftsave" data-edit="${esc(d.edit || "")}">${d.edit ? "Save changes" : "Save to my recipes"}</button>
       ${d.edit ? "" : `<button class="btn ghost" data-act="newrecipe">← Start over</button>`}</div>`);
@@ -1017,13 +1111,15 @@ async function draftSave(editId) {
   const en = v("dEn"), zh = v("dZh");
   if (!en && !zh) return toast("Give it a name");
   if (!ingList.length) return toast("Add at least one ingredient");
-  const stepList = $("#dSteps").value.split("\n").map((s) => s.replace(/^\s*(\d+[.)、]|[-*•])\s*/, "").trim()).filter(Boolean);
+  const lines = (id) => $(id).value.split("\n").map((s) => s.replace(/^\s*(\d+[.)、]|[-*•])\s*/, "").trim()).filter(Boolean);
+  const stepList = lines("#dSteps"), stepList_zh = lines("#dStepsZh");
+  const numbered = (l) => l.map((s, k) => `${k + 1}. ${s}`).join("\n");
   const c = {
     id: editId || "custom:" + uid(), name: zh || en, en: zh && en ? en : "", url: v("dUrl"), cat: v("dCat"), protein: v("dProt"),
     stars: +v("dStars") || 2, serves: +v("dServes") || null, desc: v("dDesc"), img: v("dImg"), kcal: null,
     ings: ingList.map((i) => ({ n: i.zh || ALIAS[i.en.toLowerCase()] || i.en, opt: i.optional || i.seasoning })),
     table: ingList.filter((i) => i.qty || i.unit).map((i) => [i.en || i.zh, i.qty, i.unit]),
-    steps: stepList.map((s, k) => `${k + 1}. ${s}`).join("\n"), ingList, stepList,
+    steps: numbered(stepList), steps_zh: numbered(stepList_zh), ingList, stepList, stepList_zh,
   };
   const at = DB.custom.findIndex((x) => x.id === c.id);
   if (at >= 0) DB.custom[at] = c; else DB.custom.push(c);
@@ -1263,6 +1359,12 @@ document.addEventListener("click", async (e) => {
     case "swap": swapDish(d, +t.dataset.i); break;
     case "lock": plan.days[d].locked = !plan.days[d].locked; save("plan"); render(); break;
     case "rmday": delete plan.days[d]; save("plan"); render(); break;
+    case "rmdish": {
+      const day = plan.days[d]; day.dishes.splice(+t.dataset.i, 1);
+      if (!day.dishes.length) delete plan.days[d];
+      save("plan"); render(); break;
+    }
+    case "adddish": addDishPicker(d); break;
     case "addcook": {
       const ctx = planCtx(Date.now() % 1e9); const used = new Set(Object.values(plan.days).flatMap((x) => x.dishes));
       const dishes = slotsFor().map((s) => { const b = rank(s, ctx, used)[0]; if (b) { used.add(b.r.id); reserve(b.r, ctx); } return b?.r.id; }).filter(Boolean);
@@ -1274,7 +1376,7 @@ document.addEventListener("click", async (e) => {
       else openModal(`<h3>Which dish do you want to update?</h3>${ids.map((x) => `<button class="btn" style="display:block;margin:6px 0" data-act="update" data-id="${esc(x)}" data-d="${d}">${esc(BYID[x]?.name)}</button>`).join("")}`);
       break;
     }
-    case "weeknav": plan.weekOf = addDays(plan.weekOf, +v); plan.days = Object.fromEntries(Object.entries(plan.days).filter(([k]) => k >= addDays(plan.weekOf, -7))); save("plan"); render(); break;
+    case "weeknav": weekOff = v === "0" ? 0 : weekOff + Math.sign(+v); render(); if (!weekOff) scrollToToday(); break;
     case "open": openRecipe(id); break;
     case "scale": { const y = $("#modal .sheet").scrollTop; openRecipe(id, +v); $("#modal .sheet").scrollTop = y; break; }
     case "steps": fillSteps(BYID[id], v === "orig"); break;
@@ -1317,6 +1419,14 @@ document.addEventListener("click", async (e) => {
       if (s?.plan) DB.plan.shopDismiss = [...new Set([...(DB.plan.shopDismiss || []), s.k])];  // don't re-add on next sync
       DB.shopping = DB.shopping.filter((x) => x.id !== id); save("shopping", "plan"); render(); break;
     }
+    case "shoplink": {
+      const x = DB.shopping.find((y) => y.id === id); if (!x) break;
+      const ans = prompt(`Link for ${label(x.name)} (paste a product page or photo link; leave empty to remove)`, linkOf(x));
+      if (ans === null) break;
+      const u = cleanUrl(ans);
+      if (ans.trim() && !u) { toast("That link doesn't look like a web address"); break; }
+      setLink(x, u); await save("settings"); render(); toast(u ? "Link saved" : "Link removed"); break;
+    }
     case "shopday": {
       const skip = new Set(DB.plan.shopSkip || []); skip.has(d) ? skip.delete(d) : skip.add(d);
       DB.plan.shopSkip = [...skip]; await save("plan"); render(); break;
@@ -1329,7 +1439,7 @@ document.addEventListener("click", async (e) => {
     case "shopcopy": {
       const open = DB.shopping.filter((x) => !x.done && (!ui.store || storeOf(x) === ui.store)), g = {};
       for (const x of open) (g[storeOf(x)] ||= []).push(x);
-      const txt = S().stores.filter((st) => g[st]).map((st) => `🏬 ${st}\n` + g[st].map((x) => `• ${label(x.name)}${x.amt ? ` (≈ ${x.amt})` : ""}`).join("\n")).join("\n\n");
+      const txt = S().stores.filter((st) => g[st]).map((st) => `🏬 ${st}\n` + g[st].map((x) => `• ${label(x.name)}${x.amt ? ` (≈ ${x.amt})` : ""}${linkOf(x) ? `\n  ${linkOf(x)}` : ""}`).join("\n")).join("\n\n");
       try { await navigator.clipboard.writeText(txt); toast("Copied"); } catch { openModal(`<h3>Shopping list</h3><textarea style="min-height:240px">${esc(txt)}</textarea>`); }
       break;
     }
@@ -1368,10 +1478,19 @@ document.addEventListener("change", async (e) => {
   const { act, id, d } = t.dataset || {};
   if (act === "servings") { currentWeek().days[d].servings = +t.value; save("plan"); render(); }
   if (act === "storerole") { DB.settings.storeRoles = { ...S().storeRoles, [t.dataset.k]: t.value }; await save("settings"); render(); }
+  if (act === "shopformstore" && t.value === "__other") {
+    const n = await askStore();
+    if (!n) { t.value = ""; return; }
+    if (![...t.options].some((o) => o.value === n)) t.lastElementChild.before(new Option(n, n));
+    t.value = n;
+  }
   if (act === "shopstore") {
-    const x = DB.shopping.find((y) => y.id === id); x.store = t.value;
-    DB.settings.storeMemory = { ...(DB.settings.storeMemory || {}), [String(x.item || x.name).trim().toLowerCase()]: t.value };
-    await save("shopping", "settings"); render(); toast(`${x.name} → ${t.value} from now on`);
+    const x = DB.shopping.find((y) => y.id === id);
+    const val = t.value === "__other" ? await askStore() : t.value;
+    if (!val) return render();
+    x.store = val;
+    DB.settings.storeMemory = { ...(DB.settings.storeMemory || {}), [String(x.item || x.name).trim().toLowerCase()]: val };
+    await save("shopping", "settings"); render(); toast(`${x.name} → ${val} from now on`);
   }
   if (act === "shoptick") { const s = DB.shopping.find((x) => x.id === id); s.done = t.checked; save("shopping"); render(); }
   if (act === "pmove") { const p = DB.pantry.find((x) => x.id === id); p.loc = t.value; learnLoc(p.name, t.value); await save("pantry"); render(); toast(`Got it — ${p.name} goes in the ${t.value} from now on`); }
@@ -1420,12 +1539,15 @@ document.addEventListener("submit", async (e) => {
     await save("pantry"); closeModal(); render();
   }
   if (kind === "shopadd" && f.n.value.trim()) {
-    const names = f.n.value.split(/[,，、\n]/).map((x) => x.trim()).filter(Boolean), st = f.store.value;
+    const names = f.n.value.split(/[,，、\n]/).map((x) => x.trim()).filter(Boolean), st = f.store.value === "__other" ? "" : f.store.value;
+    const link = cleanUrl(f.link?.value);
+    if (f.link?.value.trim() && !link) return toast("That link doesn't look like a web address");
     for (const n of names) {
-      DB.shopping.push({ id: uid(), name: n, done: false, ...(st ? { store: st } : {}) });  // auto shop is worked out live, so better rules apply later
+      DB.shopping.push({ id: uid(), name: n, done: false, ...(st ? { store: st } : {}) });
+      if (link) setLink({ name: n }, link);  // auto shop is worked out live, so better rules apply later
       if (st) DB.settings.storeMemory = { ...(DB.settings.storeMemory || {}), [n.toLowerCase()]: st };
     }
-    await save("shopping", ...(st ? ["settings"] : [])); render(); toast(names.map((n) => `${n} → ${storeOf(DB.shopping.find((x) => x.name === n))}`).join(" · "));
+    await save("shopping", ...(st || link ? ["settings"] : [])); render(); toast(names.map((n) => `${n} → ${storeOf(DB.shopping.find((x) => x.name === n))}`).join(" · "));
     $("[data-form=shopadd] input[name=n]")?.focus(); autoTranslate();
   }
   if (kind === "storeadd" && f.n.value.trim()) { DB.settings.stores = [...new Set([...S().stores, f.n.value.trim()])]; await save("settings"); render(); }
@@ -1433,12 +1555,24 @@ document.addEventListener("submit", async (e) => {
 });
 $("#lang").innerHTML = Object.entries(LANGS).map(([k, v]) => `<option value="${k}" ${k === LANG ? "selected" : ""}>${v}</option>`).join("");
 $("#lang").onchange = (e) => { LANG = e.target.value; try { localStorage.setItem("lang", LANG); } catch {} render(); };
-$("#tabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; TAB = b.dataset.tab; render(); window.scrollTo(0, 0); });
+$("#tabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; TAB = b.dataset.tab; render(); window.scrollTo(0, 0); if (TAB === "week") { weekOff = 0; render(); scrollToToday(); } });
+// bring today's card into view (Sunday is at the bottom of the week)
+function scrollToToday() { if (TAB === "week" && !weekOff) requestAnimationFrame(() => $(".card.day.today")?.scrollIntoView({ block: "center" })); }
+window.addEventListener("online", () => flush());
+setInterval(() => { if (pending().length) flush(); }, 30_000);
+if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("sw.js").catch(() => {});
+// app left open past midnight → move to the new day (and new week on Monday)
+let shownDay = today();
+setInterval(() => { if (today() !== shownDay && $("#modal").hidden) { shownDay = today(); weekOff = 0; render(); scrollToToday(); } }, 60_000);
 // another phone may have changed things — refresh when tab regains focus (unless a dialog is open)
-document.addEventListener("visibilitychange", async () => { if (!document.hidden && $("#modal").hidden) { await load(); render(); } });
+document.addEventListener("visibilitychange", async () => {
+  if (document.hidden || !$("#modal").hidden) return;
+  if (today() !== shownDay) { shownDay = today(); weekOff = 0; }
+  await load(); render();
+});
 
 load().then(() => {
-  render(); autoTranslate();
+  render(); scrollToToday(); autoTranslate();
   // iPhone share sheet / bookmarklet: /?add=<link or text> opens the import box ready to go
   const add = new URLSearchParams(location.search).get("add");
   if (add) { history.replaceState(null, "", location.pathname); TAB = "recipes"; render(); newRecipe(add); }

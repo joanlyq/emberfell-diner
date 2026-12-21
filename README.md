@@ -2,11 +2,11 @@
 
 Home meal planner on the home wifi. Fridge/pantry → weekly dinner plan (2–4 serves, leftovers = lunch) → shopping list. Recipes from [HowToCook](https://github.com/Anduin2017/HowToCook). Pet batch cooking for cat + dog.
 
-No installs. Uses macOS built-in `python3` (stdlib only — no pip, no venv).
+No pip packages. Runs on any `python3` (stdlib only — no pip, no venv); this Mac runs it on Homebrew Python (`/opt/homebrew/bin/python3`).
 
 ## Set up (first time)
 
-Needs macOS/Linux with `python3` (3.9+) and `git`. No packages to install.
+Needs macOS/Linux with `python3` (3.9+ works; use a supported one, e.g. `brew install python`) and `git`. No packages to install.
 
 ```bash
 git clone https://github.com/joanlyq/emberfell-diner.git
@@ -32,7 +32,7 @@ Other port: `PORT=9000 ./start.sh`.
 
 ## Auto-start (installed)
 
-A macOS launch agent (`~/Library/LaunchAgents/com.emberfell.diner.plist`) starts the server at login and restarts it if it crashes. Log: `logs/server.log`. No need to run `./start.sh` any more (it would clash on port 8080).
+A macOS launch agent (`~/Library/LaunchAgents/com.emberfell.diner.plist`) starts the server at login with `/opt/homebrew/bin/python3` and restarts it if it crashes. Log: `logs/server.log`. No need to run `./start.sh` any more (it would clash on port 8080).
 
 - Restart after a `server.py` change: `launchctl kickstart -k gui/$(id -u)/com.emberfell.diner`
 - Stop + turn off auto-start: `launchctl bootout gui/$(id -u)/com.emberfell.diner`
@@ -66,8 +66,10 @@ Away from home: Tailscale on the Mac + phones, then `http://<mac-tailscale-name>
 - **Herbs & garden**: own section. Never offered as "used up" after cooking, since you grow them.
 - **Shopping tab**: add anything (toilet paper, cat litter…), comma-separated. Grouped by shop (Settings → Where you shop: add/rename/reorder shops and choose which shop gets fruit & veg, meat, seafood, pet stuff, hardware & garden; everything else → first shop). Change an item's shop once and it remembers. "Shopping at" chips show one shop's list while you're there.
 - **Planned dinners** feed the list automatically from planned dinners from today on: from today on — this week and any week you planned ahead. "This shop covers" chips pick which days this trip is for. Each line: what's missing from fridge/pantry, ≈ amount scaled to that day's servings (combined across dishes), which dinner needs it, grouped by aisle. Changing the plan or pantry updates it; your own lines and ticked lines are never touched; ✕ on a plan line keeps it off (↻ Refresh brings it back). "⚖️ Check you have enough" lists things you have that several dinners use. "Bought → pantry" moves ticked items into the pantry. Copy = grouped text for notes/messages.
+- **This week follows the calendar**: always opens on the current week with today highlighted and scrolled into view; rolls over at midnight. ‹ › peek at other weeks (not saved).
+- **Offline**: the last copy of your data is kept on the phone, so the shopping list still shows and ticks with no signal; changes sync when the connection returns (a bar at the top says so). Reloading the page with no signal needs https (service worker) — e.g. `tailscale serve`.
 - **Thaw reminder**: if today's or tomorrow's dish needs something that is only in the freezer, "This week" shows a banner to move it to the fridge.
-- **Add a recipe** (Recipes → + Add recipe): paste a recipe website link, a video link, or plain text. You get a one-page draft (English + 中文 name, category, protein, difficulty, serves, photo, ingredients with amounts, steps) to check, then save. Imported recipes behave like HowToCook ones: suggestions, planner, shopping amounts, cooking interview. Your own recipes have an **Edit** button.
+- **Add a recipe** (Recipes → + Add recipe): paste a recipe website link, a video link, or plain text. You get a one-page draft (English + 中文 name, category, protein, difficulty, serves, photo, ingredients with amounts, steps) to check, then save. Imported recipes behave like HowToCook ones: suggestions, planner, shopping amounts, cooking interview. Your own recipes have an **Edit** button. Steps are kept in both 中文 and English: a Chinese source keeps its original wording in 中文 (English is a translation), and the recipe's English/中文 toggle picks which you see.
   - Recipe websites: read from the page's built-in recipe data (schema.org) — works even without AI.
   - Videos (YouTube, Bilibili, TikTok, Instagram…): `yt-dlp` reads title, description and captions only (nothing downloaded). If the description links to a written recipe, that page is used instead.
   - Pasted text / captions / pages without recipe data: tidied by a local AI model.
